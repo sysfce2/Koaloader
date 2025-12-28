@@ -1,34 +1,41 @@
-#include <koaloader/koaloader.hpp>
-#include <build_config.h>
-#include <koalabox/io.hpp>
-#include <koalabox/loader.hpp>
+#include <set>
+
+#include <koalabox/config.hpp>
+#include <koalabox/globals.hpp>
+#include <koalabox/lib.hpp>
 #include <koalabox/logger.hpp>
-#include <koalabox/win_util.hpp>
+#include <koalabox/path.hpp>
+#include <koalabox/platform.hpp>
+#include <koalabox/str.hpp>
 #include <koalabox/util.hpp>
 
-namespace koaloader {
+#include "build_config.h"
 
-    Config config = {};
+#include "koaloader/koaloader.hpp"
 
-    const auto bitness = std::to_string(8 * sizeof(uintptr_t));
+#include "patcher/patcher.hpp"
+#include "win_api/file_api.hpp"
 
-    Path self_directory;
+namespace {
+    namespace kb = koalabox;
+    namespace fs = std::filesystem;
+
+    fs::path self_directory;
 
     bool loaded = false;
 
     bool is_loaded_by_target() {
-        if (config.targets.empty()) {
+        if(koaloader::config.targets.empty()) {
             return true;
         }
 
-        const auto process_handle = koalabox::win_util::get_module_handle(nullptr);
-        const auto executable_path = Path(koalabox::win_util::get_module_file_name(process_handle));
-        const auto executable_name = executable_path.filename().string();
+        static const auto executable_path = kb::lib::get_fs_path(nullptr);
+        static const auto executable_name = kb::path::to_str(executable_path.filename());
 
         bool target_found = false;
-        for (const auto& target: config.targets) {
-            if (target < equals > executable_name) {
-                LOG_DEBUG("Target found: '{}'", target)
+        for(const auto& target : koaloader::config.targets) {
+            if(kb::str::eq(target, executable_name)) {
+                LOG_DEBUG("Target found: '{}'", target);
                 target_found = true;
                 break;
             }
@@ -37,42 +44,47 @@ namespace koaloader {
         return target_found;
     }
 
-    Set<String> generate_well_known_modules() {
-        const Set<String> well_known_names{
+    std::set<std::string> generate_well_known_modules() {
+        const std::set<std::string> well_known_names{
             "Unlocker",
             "Lyptus",
             "ScreamAPI",
+            "scream_api",
             "SmokeAPI",
+            "smoke_api",
             "UplayR1Unlocker",
             "UplayR2Unlocker",
+            "KoaloaderA",
+            "KoaloaderB",
+            "KoaloaderC",
         };
 
-        Set<String> well_known_modules;
+        std::set<std::string> well_known_modules;
 
-        for (const auto& name: well_known_names) {
+        for(const auto& name : well_known_names) {
             well_known_modules.insert(name + ".dll");
-            well_known_modules.insert(name + bitness + ".dll");
+            well_known_modules.insert(std::format("{}{}.dll", name, kb::platform::bitness));
         }
 
         return well_known_modules;
     }
 
-    void inject_module(const Path& path, bool required) {
+    void inject_module(const fs::path& path, const bool required) {
         try {
-            koalabox::win_util::load_library_or_throw(path);
+            kb::lib::load_or_throw(path);
 
-            LOG_INFO(R"(✅ Loaded module: "{}")", path.string())
+            LOG_INFO(R"(Loaded module: "{}")", path.string());
 
             loaded = true;
-        } catch (const Exception& e) {
-            const auto message = fmt::format(
-                "Error loading module \"{}\":\n\t{}", path.string(), e.what()
+        } catch(const std::exception& e) {
+            const auto message = std::format(
+                R"(Error loading module "{}": {})",
+                path.string(),
+                e.what()
             );
 
-            if (required) {
-                koalabox::util::panic(message);
-            } else {
-                LOG_WARN("{}", message)
+            if(required) {
+                kb::util::panic(message);
             }
         }
     }
@@ -82,36 +94,35 @@ namespace koaloader {
      * don't share a common interface, we have to use these dirty tricks
      * to keep the code DRY.
      */
-    enum class ControlOperation {
-        NO_OP,
-        CONTINUE_OP,
-        RETURN_OP
-    };
+    enum class ControlOperation { NO_OP, CONTINUE_OP, RETURN_OP };
 
-#define PROCESS_CONTROL_OPERATION(RESULT) \
-    switch (RESULT) {                     \
-        case ControlOperation::CONTINUE_OP: continue; \
-        case ControlOperation::RETURN_OP: return; \
-        case ControlOperation::NO_OP: {}; \
+#define PROCESS_CONTROL_OPERATION(RESULT)                                                          \
+    switch (RESULT) {                                                                              \
+        case ControlOperation::CONTINUE_OP:                                                        \
+            continue;                                                                              \
+        case ControlOperation::RETURN_OP:                                                          \
+            return;                                                                                \
+        case ControlOperation::NO_OP: {                                                            \
+        };                                                                                         \
     }
 
     ControlOperation process_file(const std::filesystem::directory_entry& entry) {
-        LOG_TRACE(R"(Processing file: "{}")", entry.path().string())
+        LOG_TRACE(R"(Processing file: "{}")", kb::path::to_str(entry.path()));
 
         // Skip directories
-        if (entry.is_directory()) {
+        if(entry.is_directory()) {
             return ControlOperation::CONTINUE_OP;
         }
 
         const auto& path = entry.path();
 
         // Skip files without filename
-        if (not path.has_filename()) {
+        if(not path.has_filename()) {
             return ControlOperation::CONTINUE_OP;
         }
 
         // Skip non-DLLs
-        if (path.extension().string() < not_equals > ".dll") {
+        if(not kb::str::eq(path.extension().string(), ".dll")) {
             return ControlOperation::CONTINUE_OP;
         }
 
@@ -119,8 +130,8 @@ namespace koaloader {
 
         const static auto well_known_modules = generate_well_known_modules();
 
-        for (const auto& dll: well_known_modules) {
-            if (filename < equals > dll) {
+        for(const auto& dll : well_known_modules) {
+            if(kb::str::eq(filename, dll)) {
                 inject_module(path, true);
 
                 return ControlOperation::RETURN_OP;
@@ -130,107 +141,120 @@ namespace koaloader {
         return ControlOperation::NO_OP;
     }
 
-    void inject_modules(const Path& starting_directory) {
-        using namespace std::filesystem;
+    void inject_modules(const fs::path& starting_directory) {
+        LOG_DEBUG(R"(Beginning search in "{}")", kb::path::to_str(starting_directory));
 
-        LOG_DEBUG(R"(Beginning search in "{}")", starting_directory.string())
+        if(koaloader::config.auto_load) {
+            LOG_INFO("Entering auto-loading mode");
 
-        if (config.auto_load) {
-            LOG_INFO("🤖 Entering auto-loading mode")
-
-            const static directory_options dir_options = (
-                directory_options::follow_directory_symlink |
-                directory_options::skip_permission_denied
-            );
+            static constexpr fs::directory_options dir_options =
+                fs::directory_options::follow_directory_symlink |
+                fs::directory_options::skip_permission_denied;
 
             // First try searching in parent directories
-            LOG_DEBUG("Searching in parent directories")
+            LOG_DEBUG("Searching in parent directories");
 
             auto current = starting_directory;
-            Path previous;
+            fs::path previous;
             do {
-                for (const auto& entry: directory_iterator(current, dir_options)) {
+                for(const auto& entry : fs::directory_iterator(current, dir_options)) {
                     PROCESS_CONTROL_OPERATION(process_file(entry))
                 }
 
                 previous = current;
                 current = current.parent_path();
-            } while (not equivalent(current, previous));
+            } while(not equivalent(current, previous));
 
             // Then recursively go over all files in current working directory
-            LOG_DEBUG("Searching in subdirectories")
+            LOG_DEBUG("Searching in subdirectories");
 
-            for (const auto& entry: recursive_directory_iterator(starting_directory, dir_options)) {
+            for(const auto& entry : fs::recursive_directory_iterator(starting_directory, dir_options)) {
                 PROCESS_CONTROL_OPERATION(process_file(entry))
             }
         } else {
-            for (const auto& module: config.modules) {
-                auto path = Path(module.path);
+            for(const auto& module : koaloader::config.modules) {
+                const auto path = kb::path::from_str(module.path);
 
-                if (path.is_absolute()) {
+                if(path.is_absolute()) {
                     inject_module(path, module.required);
                 } else {
                     inject_module(path, false);
 
-                    if (not loaded) {
+                    if(not loaded) {
                         inject_module(self_directory / path, false);
                     }
 
-                    if (not loaded) {
-                        koalabox::util::panic(
-                            "Error loading module with relative path. Search locations:\n{}\n{}",
-                            absolute(path).string(), absolute(self_directory / path).string()
+                    if(not loaded) {
+                        kb::util::panic(
+                            std::format(
+                                "Error loading module with relative path. Search locations:\n{}\n{}",
+                                kb::path::to_str(absolute(path)),
+                                kb::path::to_str(absolute(self_directory / path).string())
+                            )
                         );
                     }
                 }
             }
         }
     }
+}
 
-    void init(const HMODULE& self_module) {
+namespace koaloader {
+    Config config{};
+
+    void init(const HMODULE self_module) {
         try {
-            DisableThreadLibraryCalls(self_module);
+            kb::globals::init_globals(self_module, PROJECT_NAME);
 
-            self_directory = koalabox::loader::get_module_dir(self_module);
+            self_directory = kb::lib::get_fs_path(self_module).parent_path();
 
-            try {
-                const auto config_path = self_directory / "Koaloader.config.json";
-                const auto config_str = koalabox::io::read_file(config_path);
-                config = Json::parse(config_str);
-            } catch (const Exception& e) {}
+            config = kb::config::parse<Config>();
 
-            if (config.logging) {
-                koalabox::logger::init_file_logger(self_directory / "Koaloader.log.log");
+            if(config.logging) {
+                kb::logger::init_file_logger(kb::paths::get_log_path());
             }
 
-            LOG_INFO("🐨 {} 📥 v{} | Compiled at '{}'", PROJECT_NAME, PROJECT_VERSION, __TIMESTAMP__)
+            LOG_INFO("{} v{}{} | Built at '{}'", PROJECT_NAME, PROJECT_VERSION, VERSION_SUFFIX, __TIMESTAMP__);
+            LOG_DEBUG("Parsed config:\n{}", nlohmann::ordered_json(config).dump(2));
 
-            const auto exe_path = koalabox::win_util::get_module_file_name_or_throw(nullptr);
-            LOG_DEBUG(R"(Executable path: "{}" [{}-bit])", exe_path, bitness)
-            LOG_DEBUG(R"(Current working directory: "{}")", std::filesystem::current_path().string())
-            LOG_DEBUG(R"(Koaloader directory: "{}")", self_directory.string())
+            const auto exe_path = kb::lib::get_fs_path(nullptr);
 
-            if (config.enabled) {
-                if (is_loaded_by_target()) {
+            LOG_DEBUG(
+                R"(Executable path:     "{}" [{}-bit])",
+                kb::path::to_str(exe_path),
+                kb::platform::bitness
+            );
+            LOG_DEBUG(
+                R"(Current working dir: "{}")",
+                kb::path::to_str(std::filesystem::current_path())
+            );
+            LOG_DEBUG(R"(Koaloader directory: "{}")", kb::path::to_str(self_directory));
+
+            if(config.enabled) {
+                if(is_loaded_by_target()) {
                     inject_modules(self_directory);
 
-                    if (not loaded) {
+                    if(not loaded) {
                         inject_modules(std::filesystem::absolute("."));
                     }
                 } else {
-                    LOG_DEBUG("Not loaded by target process. Skipping injections.")
+                    LOG_DEBUG("Not loaded by target process. Skipping injections.");
                 }
             } else {
-                LOG_DEBUG("Koaloader is not enabled in config")
+                LOG_DEBUG("Koaloader is not enabled in config");
             }
 
-            LOG_INFO("🚀 Initialization complete")
-        } catch (const Exception& e) {
-            koalabox::util::panic("Initialization error: {}", e.what());
+            file_api::hide_files();
+
+            patcher::patch_strings();
+
+            LOG_INFO("Initialization complete");
+        } catch(const std::exception& e) {
+            kb::util::panic(std::format("Initialization error: {}", e.what()));
         }
     }
 
     void shutdown() {
-        LOG_INFO("💀 Shutdown complete")
+        LOG_INFO("Shutdown complete");
     }
 }
